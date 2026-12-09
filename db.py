@@ -31,51 +31,33 @@ def band_number(band_id):
 
 
 # --- Sessions ---
-class BandInUse(Exception):
-    """Raised when admitting a patient onto a band that's already on someone."""
-
-
 def get_sessions():
     if client is None:
         return []
     return client.table("sessions").select("*").eq("active", True).execute().data
 
 
-def active_sessions_on(number):
-    return client.table("sessions").select("id, patient_name").eq("band_id", number).eq("active", True).execute().data
+def end_session(session_id):
+    client.table("sessions").update({"active": False, "ended_at": datetime.now(timezone.utc).isoformat()})         .eq("id", session_id).execute()
 
 
-def insert_session(details):
+def start_session(details):
+    """Starts a session for a patient on a band. details has the sessions columns (band_id, patient_name, ...).
+    A band holds one patient at a time, so any session still open on it is ended first. Returns the new row."""
+    if client is None:
+        raise RuntimeError("Supabase isn't configured (check .env)")
+    old = client.table("sessions").select("id").eq("band_id", details["band_id"]).eq("active", True).execute().data
+    for row in old:
+        end_session(row["id"])
     # Sessions need a row in bands first (foreign key). ignore_duplicates leaves an existing band untouched.
     client.table("bands").upsert({"id": details["band_id"], "current_charge": 0, "active": True},
                                  ignore_duplicates=True).execute()
     return client.table("sessions").insert({**details, "active": True}).execute().data[0]
 
 
-def end_session(session_id):
-    client.table("sessions").update({"active": False, "ended_at": datetime.now(timezone.utc).isoformat()}) \
-        .eq("id", session_id).execute()
-
-
-def create_session(details):
-    """Admits a patient from the API. details has the sessions columns (band_id, patient_name, ...)."""
-    if client is None:
-        raise RuntimeError("Supabase isn't configured (check .env)")
-    active = active_sessions_on(details["band_id"])
-    if active:
-        raise BandInUse(f"Band {details['band_id']} is already on {active[0]['patient_name']} (session {active[0]['id']})")
-    return insert_session(details)
-
-
-def start_session(details):
-    """A band announced a new patient over MQTT. The band is the source of truth, so any
-    session still open on it is ended first. Returns the new session row."""
-    if client is None:
-        raise RuntimeError("Supabase isn't configured (check .env)")
-    for old in active_sessions_on(details["band_id"]):
-        end_session(old["id"])
-        print(f"Ended session {old['id']} ({old['patient_name']}): band {details['band_id']} has a new patient")
-    return insert_session(details)
+def update_session(session_id, fields):
+    """Changes some of a session's columns (patient details, notes, nurse). Returns the updated row."""
+    return client.table("sessions").update(fields).eq("id", session_id).execute().data[0]
 
 
 # --- Readings, events and alerts (all tied to a session) ---
@@ -119,3 +101,51 @@ def save_alert(session_id, sample, event):
         # Matched by session and type rather than a saved id, so it still works after a backend restart.
         (client.table("alerts").update({"status": "resolved", "resolved_at": to_iso(sample["ts"])})
          .eq("session_id", session_id).eq("type", alert["metric"]).eq("status", "active").execute())
+
+
+# --- Patient detail page ---
+def get_session(session_id):
+    rows = client.table("sessions").select("*").eq("id", session_id).execute().data
+    return rows[0] if rows else None
+
+
+
+
+def recent_vitals(session_id, since_ts):
+    """The session's readings since since_ts, oldest first."""
+    return (client.table("vitals").select("created_at, heart_rate, oxygen_sat")
+            .eq("session_id", session_id).gte("created_at", to_iso(since_ts))
+            .order("created_at").execute().data)
+
+
+# --- Nurses ---
+def get_nurses():
+    return client.table("nurses").select("*").order("id").execute().data
+
+
+def add_nurse(details):
+    return client.table("nurses").insert(details).execute().data[0]
+
+
+def unassign_nurse(nurse_id, active_only):
+    """Takes a nurse off their patients' sessions: just the current patients (active_only),
+    or every session that mentions them (needed before the nurse row can be deleted)."""
+    query = client.table("sessions").update({"nurse_id": None}).eq("nurse_id", nurse_id)
+    if active_only:
+        query = query.eq("active", True)
+    query.execute()
+    if not active_only:
+        client.table("sessions").update({"notes_updated_by": None}).eq("notes_updated_by", nurse_id).execute()
+
+
+def set_on_shift(nurse_id, on_shift):
+    """Needs the on_shift column on nurses (see the README)."""
+    row = client.table("nurses").update({"on_shift": on_shift}).eq("id", nurse_id).execute().data[0]
+    if not on_shift:
+        unassign_nurse(nurse_id, active_only=True)  # their patients go back to the waiting list
+    return row
+
+
+def delete_nurse(nurse_id):
+    unassign_nurse(nurse_id, active_only=False)
+    client.table("nurses").delete().eq("id", nurse_id).execute()

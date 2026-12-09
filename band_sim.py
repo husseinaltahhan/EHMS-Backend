@@ -1,9 +1,10 @@
 """Fake band simulator: publishes vitals to the MQTT broker.
 
-The first message is a session_start carrying the patient's details; every message after that is a vitals reading.
+Like the real band, it only sends vitals: a nurse starts the session from the band's page on the dashboard.
+With --admit it first sends a session_start carrying the patient's details, which starts a session itself.
 
 Usage: python band_sim.py [--host localhost] [--band band1] [--mode normal|tachy|hypoxia|noisy]
-                          [--name "Jane Doe"] [--age 70] [--sex Female] [--mrn 123456] [--ctas 3]
+                          [--admit [--name "Jane Doe"] [--age 70] [--sex Female] [--mrn 123456] [--ctas 3]]
 """
 import argparse
 import json
@@ -48,6 +49,7 @@ def main() -> None:
     ap.add_argument("--band", default="band1")
     ap.add_argument("--mode", default="tachy", choices=["normal", "tachy", "hypoxia", "noisy"])
     ap.add_argument("--interval", type=float, default=1.0)
+    ap.add_argument("--admit", action="store_true", help="start a session from the simulator (old behaviour)")
     ap.add_argument("--name")
     ap.add_argument("--age", type=int)
     ap.add_argument("--sex")
@@ -60,10 +62,11 @@ def main() -> None:
     client.loop_start()
     topic = f"zigbee2mqtt/{a.band}"
 
-    # qos=1: the broker confirms it got the message, so the session start isn't silently lost.
-    start = make_session_start(a)
-    client.publish(topic, json.dumps(start), qos=1).wait_for_publish()
-    print(f"started session on {topic}: {start['patient']}")
+    if a.admit:
+        # qos=1: the broker confirms it got the message, so the session start isn't silently lost.
+        start = make_session_start(a)
+        client.publish(topic, json.dumps(start), qos=1).wait_for_publish()
+        print(f"started session on {topic}: {start['patient']}")
 
     print(f"publishing {a.mode} to {topic}")
     while True:
